@@ -14,12 +14,15 @@ final class VectorLargePointwise implements PreparedConvBackend.Kernel {
     private final boolean fma;
     private final boolean six = !Boolean.getBoolean("lwppocr.disableSixPointwise");
 
-
     static VectorLargePointwise prepare(float[] weights, int offset, int[] p) {
-        // Wider coverage is exclusive to explicitly requested fused arithmetic.
-        int minimum = Boolean.getBoolean("lwppocr.vectorFma")
-                && !Boolean.getBoolean("lwppocr.disableExtendedFmaPointwise")
-                ? Boolean.getBoolean("lwppocr.smallFmaPointwise") ? 32 : 64 : 256;
+        // On 16-pixel boundaries, smaller projections also amortize packing.
+        boolean fused = Boolean.getBoolean("lwppocr.vectorFma");
+        boolean complete = LANES == 8 && !fused && p[4] % 2 == 0
+                && (long) p[2] * p[3] % 16 == 0 && (long) p[2] * p[3] >= 256;
+        int minimum = complete ? 32 : 256;
+        if (fused && !Boolean.getBoolean("lwppocr.disableExtendedFmaPointwise")) {
+            minimum = Boolean.getBoolean("lwppocr.smallFmaPointwise") ? 32 : 64;
+        }
         if (p[0] != 1 || p[1] < minimum || p[4] < minimum || p[2] <= 0 || p[3] <= 0
                 || p[5] != 1 || p[6] != 1 || p[9] <= 0 || p[10] <= 0
                 || p[7] != 1 || p[8] != 1 || p[15] != 1
@@ -27,14 +30,14 @@ final class VectorLargePointwise implements PreparedConvBackend.Kernel {
                 || p[2] != p[16] || p[3] != p[17]
                 || (long) p[2] * p[3] < 64
                 || (long) p[1] * PANEL > 262144) return null;
-        return new VectorLargePointwise(weights, offset, p[1], p[4], p[2] * p[3]);
+        return new VectorLargePointwise(weights, offset, p[1], p[4], p[2] * p[3], fused);
     }
 
-    private VectorLargePointwise(float[] weights, int offset, int channels, int outputChannels, int plane) {
+    private VectorLargePointwise(float[] weights, int offset, int channels, int outputChannels, int plane, boolean fused) {
         this.weights = weights; this.weightOffset = offset;
         this.channels = channels; this.outputChannels = outputChannels; this.plane = plane;
         // Opt-in: fused rounding is not Scalar-bit-identical.
-        this.fma = Boolean.getBoolean("lwppocr.vectorFma");
+        this.fma = fused;
     }
 
     // Per-worker scratch is session-reused. Canonical weights are never copied.
@@ -49,6 +52,11 @@ final class VectorLargePointwise implements PreparedConvBackend.Kernel {
             int first = row * PANEL, pixels = Math.min(PANEL, plane - first);
             for (int k = 0; k < channels; k++)
                 System.arraycopy(input, inputOffset + k * plane + first, scratch, k * PANEL, pixels);
+            if (!fma && (pixels == PANEL || pixels == 16) && LANES == 8 && outputChannels % 2 == 0) {
+                VectorPanel32.multiply(scratch, weights, weightOffset, channels, outputChannels,
+                        bias, biasOffset, output, outputOffset + first, plane, pixels);
+                continue;
+            }
             int oc = 0;
             if(fma && six) {
                 for(;oc+5<outputChannels;oc+=6) {

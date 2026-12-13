@@ -1,6 +1,7 @@
 package io.github.lxw112190.ppocr.ppocr;
 
 import io.github.lxw112190.ppocr.golden.GoldenTestSupport;
+import io.github.lxw112190.ppocr.image.BgrImage;
 import io.github.lxw112190.ppocr.model.LwmLoader;
 import io.github.lxw112190.ppocr.model.LwmModel;
 import io.github.lxw112190.ppocr.kernels.ScalarBackend;
@@ -36,6 +37,42 @@ public final class RealRecModelGoldenTest {
             assertGraphCase(model, 7, 1, "width-7.c-output.f32");
             assertGraphCase(model, 17, 2, "width-17.c-output.f32");
         }
+    }
+
+    @Test public void heavyWidthSplitPreservesOrderAndBoundsWorkspace() throws Exception {
+        byte[] pixels = GoldenTestSupport.readBytes(getClass(), RESOURCE_ROOT + "crop-7x5.bgr");
+        BgrImage a = new BgrImage(pixels, 7, 5, 21);
+        BgrImage b = new BgrImage(new byte[21 * 5], 7, 5, 21);
+        BgrImage wide = new BgrImage(new byte[75 * 5], 25, 5, 75);
+        try (PaddleOcrRecognizer rec = new PaddleOcrRecognizer(
+                LwmLoader.load(GoldenTestSupport.resource(getClass(), RESOURCE_ROOT + "rec.lwm")),
+                PaddleOcrDictionary.load(GoldenTestSupport.resource(getClass(), RESOURCE_ROOT + "ppocr_keys.txt")))) {
+            java.util.List<BgrImage> lines = Arrays.asList(a, b, a, wide, b, a);
+            java.util.List<RecRecognitionResult> reference = rec.recognizeAll(lines, 1);
+            assertSessions(rec, 2);
+            for (int pass = 0; pass < 2; pass++) {
+                java.util.List<RecRecognitionResult> actual = rec.recognizeAll(lines, 4);
+                for (int i = 0; i < lines.size(); i++) {
+                    Assert.assertEquals(reference.get(i).getText(), actual.get(i).getText());
+                    Assert.assertEquals(reference.get(i).getScore(), actual.get(i).getScore(), 0f);
+                    Assert.assertEquals(reference.get(i).getResizedWidth(), actual.get(i).getResizedWidth());
+                }
+                assertSessions(rec, 3);
+            }
+            long[] initial = rec.workspaceBytesByWidth();
+            rec.recognizeAll(Arrays.asList(wide, wide), 2);
+            Assert.assertArrayEquals(initial, rec.workspaceBytesByWidth());
+            rec.recognizeAll(Arrays.asList(wide, wide), 2);
+            Assert.assertEquals(initial[1] * 2, rec.workspaceBytesByWidth()[1]);
+            assertSessions(rec, 3);
+        }
+    }
+
+    private static void assertSessions(PaddleOcrRecognizer rec, int expected) {
+        Assert.assertEquals(expected, rec.preparedSessionCount());
+        long total = 0;
+        for (long size : rec.workspaceBytesByWidth()) total += size;
+        Assert.assertEquals(total, rec.workspaceDiagnostics().getWorkspaceBytes());
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.github.lxw112190.ppocr.runtime;
 
 import io.github.lxw112190.ppocr.kernels.KernelBackend;
+import io.github.lxw112190.ppocr.kernels.PanelProjectionBackend;
 import io.github.lxw112190.ppocr.kernels.ProjectionArgMaxBackend;
 import io.github.lxw112190.ppocr.model.LwmModel;
 import io.github.lxw112190.ppocr.model.NodeInfo;
@@ -52,8 +53,12 @@ public final class CtcProjectionSession implements AutoCloseable {
             PreparedExecution execution = prefix.execution();
             float[] bias = execution.constant(tail.biasTensor);
             PreparedMatMulWeights prepared = execution.preparedMatMulWeights(
-                    tail.weightTensor, tail.inner, tail.columns);
-            if (prepared == null || bias == null) {
+                    tail.weightTensor, tail.inner, tail.columns,
+                    projection instanceof PanelProjectionBackend && tail.columns >= 1024
+                            && !Boolean.getBoolean("lwppocr.disableProjectionPanel"));
+            // Another backend may already own the shared representation.
+            if (prepared == null || bias == null ||
+                    (prepared.isPanelMajor() && !(projection instanceof PanelProjectionBackend))) {
                 prefix.close();
                 return null;
             }
@@ -95,7 +100,13 @@ public final class CtcProjectionSession implements AutoCloseable {
 
     private void project(float[] activation, int activationOffset, int[] bestIndices,
                          float[] bestLogits, float[] bestProbabilities) {
-        backend.projectionArgMax(activation, activationOffset, weights.canonical(), weights.offset(),
+        if (weights.isPanelMajor()) {
+            ((PanelProjectionBackend) backend).projectPanels(activation, activationOffset, weights.data(),
+                    bias, rows, weights.getInner(), weights.getColumns(), bestIndices, bestLogits,
+                    bestProbabilities, rowScratch);
+            return;
+        }
+        backend.projectionArgMax(activation, activationOffset, weights.data(), weights.offset(),
                 bias, 0, rows, weights.getInner(), weights.getColumns(), bestIndices,
                 bestLogits, bestProbabilities, rowScratch);
     }

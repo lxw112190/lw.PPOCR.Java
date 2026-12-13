@@ -1,7 +1,6 @@
 package io.github.lxw112190.ppocr.vector;
 
 import jdk.incubator.vector.FloatVector;
-import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
 /** Finishes a small batch of dense projection rows without materializing softmax output. */
@@ -43,18 +42,21 @@ final class VectorProjectionArgMaxKernel {
                 }
             }
 
-            FloatVector vectorSum = FloatVector.zero(SPECIES);
-            column = 0;
-            for (; column < bound; column += SPECIES.length()) {
-                FloatVector values = FloatVector.fromArray(SPECIES,
-                                rowScratch, scratchBase + column)
-                        .sub(maximum).lanewise(VectorOperators.EXP);
-                vectorSum = vectorSum.add(values);
+            // Keep one sum per lane. Vector EXP and
+            // unordered reductions may change rounding across JIT tiers.
+            float sum = 0;
+            if (bound != 0) {
+                for (int lane = 0; lane < SPECIES.length(); lane++) {
+                    int first = scratchBase + lane;
+                    float partial = 0;
+                    for (int i = first; i < scratchBase + bound; i += SPECIES.length()) {
+                        partial += (float) Math.exp(rowScratch[i] - maximum);
+                    }
+                    sum += partial;
+                }
             }
-            float sum = vectorSum.reduceLanes(VectorOperators.ADD);
-            for (; column < columns; column++) {
-                float value = (float) Math.exp(rowScratch[scratchBase + column] - maximum);
-                sum += value;
+            for (column = bound; column < columns; column++) {
+                sum += (float) Math.exp(rowScratch[scratchBase + column] - maximum);
             }
             bestIndices[row] = best;
             bestLogits[row] = maximum;

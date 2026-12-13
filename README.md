@@ -160,22 +160,25 @@ CLS and REC expose independent optional parallelism while preserving input and
 reading order. Applications opt in through
 `PaddleOcrOptions.setClassificationParallelism` and `setRecognitionParallelism`;
 both default to one. CLS distributes fixed-shape line evaluations over sessions
-that share decoded model constants. REC queues the largest estimated width-group
-workloads first so idle workers can immediately take the next group without
-creating duplicate sessions.
+that share decoded model constants. REC schedules width groups by estimated work.
+When one group dominates, two workers can share its lines using independent
+workspaces. The recognizer retains at most one extra session across all buckets.
+Results stay in input order. See the [three-model benchmark](docs/vector-performance.md).
 
 For CPU-budgeted scheduling, use
 `setParallelismMode(ParallelismPolicy.AUTO)` (or `setParallelism(0)`). AUTO
 derives one plan from the processors visible to the JVM, caps line workers at
-four, clamps workers to the detected line count, and prevents its planned REC
+four and DET intra-op parallelism at eight. It limits line workers to the
+detected line count and prevents the planned REC
 worker/intra-op product from exceeding that CPU budget. MANUAL remains the
 default for compatibility; either individual worker setter selects it.
 
 AUTO now applies that budget to large DET/REC convolutions and MatMul, using
 disjoint channel/row shards on a bounded shared daemon pool. Small operators,
 unsupported grouped/batched convolutions, and MANUAL sessions stay serial.
-The vector REC projection reuses 128-class weight panels across up to 32 rows;
-its retained scratch is reported separately as `projection_scratch_bytes`.
+For large vocabularies the vector REC projection reads compact 16-class
+weight panels shared across widths. Each panel serves up to 32 rows. The
+benchmark reports retained scratch separately as `projection_scratch_bytes`.
 Conv parameters and tensor bindings are also prepared before execution. Eligible
 Conv + constant BN/channel bias/residual Add + ReLU/GELU/HardSwish sequences become
 one physical instruction, with intermediate allocations removed by the same fusion
@@ -183,8 +186,9 @@ plan used by the executor. Post-ops finish the final allocation in place; this i
 yet an NHWC or register-store epilogue implementation. `fused_conv_plans` reports
 the prepared-plan counts for DET, CLS, and REC. Use `-Dlwppocr.disableConvFusion=true`
 to compare against the unfused graph without changing thresholds or models.
-Prepared dense spatial Conv also packs four-pixel input panels and keeps model
-weights contiguous across output-channel vector lanes. Supported single-batch,
+On the 256-bit Vector API path, eligible spatial and pointwise convolutions
+compute two output channels over 32 pixels using the original weights.
+The spatial fallback packs four pixels and groups weights by output channel. Supported single-batch,
 ungrouped 2x2/3x3/5x5 convolutions use row shards and session-reused scratch across
 DET, CLS, and REC; other shapes retain the existing kernels. The graph remains
 NCHW: panels are local to each instruction, not a graph-wide NHWC layout.

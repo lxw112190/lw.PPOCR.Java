@@ -50,9 +50,9 @@ jobs:
       - name: Check convolution kernels with fixed Vector species
         shell: bash
         run: |
-          for bits in 128 512; do
+          for bits in 128 256 512; do
             mvn --batch-mode --no-transfer-progress -pl lw-ppocr-vector -am \
-              -Dtest=VectorLargePointwiseTest,VectorLargePointwiseFmaTest,VectorConvTransposeRowsTest,VectorParallelTransposeTest,VectorParallelEpilogueTest,VectorRegisterConvTest,VectorParallelRegisterConvTest,VectorStrideTwoTileTest,VectorStrideTwoLoadTest -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dtest=PanelProjectionTest,VectorPreparedConvTest,VectorLargePointwiseTest,VectorLargePointwiseFmaTest,VectorConvTransposeRowsTest,VectorParallelTransposeTest,VectorParallelEpilogueTest,VectorRegisterConvTest,VectorParallelRegisterConvTest,VectorStrideTwoTileTest,VectorStrideTwoLoadTest -Dsurefire.failIfNoSpecifiedTests=false \
               -Dlwppocr.vectorBits=$bits test
           done
       - name: Check stride-two without AVX gather on x64

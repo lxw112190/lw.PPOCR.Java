@@ -145,26 +145,28 @@ UTF-8 字典加载、贪心 CTC 解码、方向校正、阅读顺序排序，以
 CLS 和 REC 支持相互独立的可选并行度，同时保持输入顺序和阅读顺序。
 应用程序可通过 `PaddleOcrOptions.setClassificationParallelism` 和
 `setRecognitionParallelism` 主动启用，二者默认值均为 1。CLS 会把固定形状的
-文本行分发到共享已解码模型常量的多个 Session；REC 会优先排队预计宽度最大的
-任务组，使空闲 Worker 能立即处理下一组任务，同时避免创建重复 Session。
+文本行分发到共享已解码模型常量的多个 Session。REC 按预估工作量调度宽度组。
+当一个组承担的工作过多时，可以由两个 Worker 分摊，结果仍按输入顺序返回。
+所有宽度合计最多额外保留一个 Session。详见[三模型实测](docs/vector-performance.md)。
 
 需要统一 CPU 预算时，可使用
 `setParallelismMode(ParallelismPolicy.AUTO)`（或 `setParallelism(0)`）。AUTO
-会根据 JVM 可见处理器生成一份计划：行级 Worker 最多为 4，并受实际检测行数限制，
+根据 JVM 可见处理器分配预算。DET 算子并行度最多为 8，行级 Worker 最多为 4，并受实际检测行数限制，
 同时保证计划中的 REC Worker 与 intra-op 乘积不超过 CPU 预算。为保持兼容，默认仍为
 MANUAL；调用任一独立 Worker 设置方法也会切回 MANUAL。
 
 AUTO 现已把预算实际应用到大型 DET/REC 卷积与 MatMul：共享有界守护线程池，
 分别按输出通道或矩阵行进行不重叠分片。小算子、不支持的分组／批量卷积及
-MANUAL Session 保留串行路径。Vector REC 投影按 128 个类别分块，在最多 32 行间
-复用权重；额外保留的缓冲单独记录为 `projection_scratch_bytes`。
+MANUAL Session 保留串行路径。大词典的 Vector REC 投影按 16 个类别连续存储权重，
+各宽度共享同一份权重，每块最多处理 32 行。额外缓冲单独记录为 `projection_scratch_bytes`。
 Conv 参数、形状和张量绑定也在运行前完成预编译。可融合的 Conv + 常量 BN／
 通道偏置／残差 Add + ReLU／GELU／HardSwish 会合成一个物理指令，执行器和
 内存规划器使用同一份融合计划，删除中间张量分配并原地完成后处理。
 目前仍为 NCHW，尚未实现 NHWC 或寄存器落盘前的 epilogue。JSON 中的
 `fused_conv_plans` 记录 DET、CLS、REC 已准备计划数量；可使用
 `-Dlwppocr.disableConvFusion=true` 在相同模型、阈值下关闭融合进行对比。
-预编译的密集空间卷积还会打包四像素输入块，并让输出通道方向的权重连续存储。
+在 256 位 Vector API 路径上，符合条件的空间卷积和 1×1 卷积直接使用原权重，
+每次计算两个输出通道、32 个像素。空间卷积回退路径按四像素打包输入，权重按输出通道连续存储。
 支持的单 batch、非分组 2×2／3×3／5×5 卷积在 DET、CLS、REC 中共用该路径，
 按输出行分片，Session 复用 scratch；其他形状保留现有内核。图仍为 NCHW，
 这是指令内部打包，并不是整图 NHWC 布局。

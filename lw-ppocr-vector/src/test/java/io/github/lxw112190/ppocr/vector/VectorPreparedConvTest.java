@@ -39,19 +39,54 @@ public final class VectorPreparedConvTest {
         }
     }
 
+    @Test public void widePanelsMatchScalarWithStridesShardsAndSpecialValues() {
+        int channels = 7, oc = 16, oh = 5;
+        for (int ow : new int[] {16, 32, 48}) for (int stride : new int[] {1, 2}) {
+            int h = oh * stride, w = ow * stride;
+            int[] p = {1, channels, h, w, oc, 3, 3, stride, stride,
+                    1, 1, 1, 1, 1, 1, 1, oh, ow};
+            for (int mode = 0; mode < 4; mode++) {
+                float[] input = values(channels * h * w + 3);
+                float[] weights = values(oc * channels * 9 + 5);
+                float[] bias = mode == 0 ? null : values(oc + 7);
+                if (mode == 2) weights[5] = Float.POSITIVE_INFINITY;
+                if (mode == 3) {
+                    Arrays.fill(input, -0.0f);
+                    Arrays.fill(weights, 1.0f);
+                    bias[7] = -0.0f;
+                }
+                float[] expected = new float[oc * oh * ow + 18], actual = new float[expected.length];
+                Arrays.fill(expected, -31); Arrays.fill(actual, -31);
+                new ScalarBackend().conv(input, 3, weights, 5, bias, 7, expected, 9,
+                        1, channels, h, w, oc, 3, 3, stride, stride, 1, 1, 1, 1, 1, oh, ow);
+                VectorBackend backend = new VectorBackend();
+                PreparedConvBackend.Kernel plan = backend.prepareConv(weights, 5, p);
+                if (VectorSupport.F32.length() == 8 && mode != 2)
+                    assertEquals(0L, backend.preparedConvWeightBytes());
+                float[] scratch = new float[plan.scratchFloats()];
+                Arrays.fill(scratch, Float.NaN);
+                plan.runRows(input, 3, bias, 7, actual, 9, scratch, 2, oh);
+                plan.runRows(input, 3, bias, 7, actual, 9, scratch, 0, 2);
+                for (int i = 0; i < actual.length; i++)
+                    assertEquals(Float.floatToIntBits(expected[i]), Float.floatToIntBits(actual[i]));
+            }
+        }
+    }
+
     @Test public void additionalPackingIsModelWideAndBudgetBounded() {
         VectorBackend backend = new VectorBackend();
-        int[] p = {1, 32, 16, 16, 32, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 16, 16};
+        // A non-panel width exercises the bounded weight cache on every species.
+        int[] p = {1, 32, 16, 15, 32, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 16, 15};
         float[][] source = {new float[32 * 32 * 9], new float[32 * 32 * 9], new float[32 * 32 * 9]};
         assertNotNull(backend.prepareConv(source[0], 0, p));
         assertNotNull(backend.prepareConv(source[1], 0, p));
         Arrays.fill(source[2], 0.0625f);
         PreparedConvBackend.Kernel scratchPlan = backend.prepareConv(source[2], 0, p);
         assertNotNull(scratchPlan);
-        float[] input = values(32 * 16 * 16);
-        float[] expected = new float[32 * 16 * 16], actual = new float[expected.length];
+        float[] input = values(32 * 16 * 15);
+        float[] expected = new float[32 * 16 * 15], actual = new float[expected.length];
         new ScalarBackend().conv(input, 0, source[2], 0, null, 0, expected, 0,
-                1, 32, 16, 16, 32, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 16, 16);
+                1, 32, 16, 15, 32, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 16, 15);
         float[] scratch = new float[scratchPlan.scratchFloats()];
         for (int repeat = 0; repeat < 3; repeat++) {
             scratchPlan.runRows(input, 0, null, 0, actual, 0, scratch, 0, 16);

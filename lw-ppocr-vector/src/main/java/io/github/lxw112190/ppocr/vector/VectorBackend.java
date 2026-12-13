@@ -9,7 +9,7 @@ import io.github.lxw112190.ppocr.kernels.PreparedConvEpilogueRowsBackend;
 import io.github.lxw112190.ppocr.kernels.ConvTransposeRowsBackend;
 import io.github.lxw112190.ppocr.kernels.InPlaceElementwiseBackend;
 import io.github.lxw112190.ppocr.kernels.KernelBackend;
-import io.github.lxw112190.ppocr.kernels.ProjectionArgMaxBackend;
+import io.github.lxw112190.ppocr.kernels.PanelProjectionBackend;
 import io.github.lxw112190.ppocr.kernels.ScalarBackend;
 import io.github.lxw112190.ppocr.runtime.BinaryPlan;
 import io.github.lxw112190.ppocr.runtime.BinaryVariant;
@@ -22,7 +22,7 @@ import jdk.incubator.vector.VectorSpecies;
 
 /** Optional JDK 25 Vector API backend with scalar fallback for unsupported kernels. */
 public final class VectorBackend implements KernelBackend, FusedGeluBackend,
-        ProjectionArgMaxBackend, InPlaceElementwiseBackend, ConvEpilogueBackend, PreparedConvBackend,
+        PanelProjectionBackend, InPlaceElementwiseBackend, ConvEpilogueBackend, PreparedConvBackend,
         ConvTransposeRowsBackend, PreparedConvEpilogueRowsBackend {
     private static final VectorSpecies<Float> SPECIES = VectorSupport.F32;
     private static final VectorShuffle<Float> ZIP_LOW = VectorShuffle.fromOp(SPECIES, i -> i / 2);
@@ -427,6 +427,29 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
     @Override
     public int projectionScratchRows(int rows, int inner, int columns) {
         return Math.min(rows, Boolean.getBoolean("lwppocr.disableProjectionPanel") ? 4 : 32);
+    }
+
+    @Override
+    public void projectPanels(float[] activations, int activationOffset, float[] panels,
+                              float[] bias, int rows, int inner, int columns,
+                              int[] indices, float[] logits, float[] probabilities, float[] scratch) {
+        if (activations == null || panels == null || bias == null || indices == null
+                || logits == null || probabilities == null || scratch == null
+                || rows <= 0 || inner <= 0 || columns <= 0 || activationOffset < 0
+                || (long) rows * inner > activations.length - activationOffset
+                || (long) inner * columns > panels.length || bias.length < columns
+                || indices.length < rows || logits.length < rows || probabilities.length < rows
+                || scratch.length < columns) {
+            throw new IllegalArgumentException("invalid panel projection dimensions");
+        }
+        int tile = Math.min(32, scratch.length / columns);
+        for (int base = 0; base < rows; base += tile) {
+            int n = Math.min(tile, rows - base);
+            VectorMatMulKernel.multiplyPanels(activations, activationOffset + base * inner, panels,
+                    scratch, n, inner, columns);
+            VectorProjectionArgMaxKernel.finish(scratch, n, columns, bias, 0,
+                    indices, logits, probabilities, base);
+        }
     }
 
     @Override

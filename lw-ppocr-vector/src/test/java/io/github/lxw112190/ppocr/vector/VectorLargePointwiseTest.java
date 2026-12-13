@@ -23,6 +23,14 @@ public final class VectorLargePointwiseTest {
         }
     }
 
+    @Test public void packedPairsCoverHalfPanelsAndNarrowerProjections() {
+        compare(512, 256, 1, 80, true);
+        if (VectorSupport.F32.length() == 8 && !Boolean.getBoolean("lwppocr.vectorFma")) {
+            compare(32, 48, 1, 272, true);
+            compare(96, 160, 3, 160, false);
+        }
+    }
+
     @Test public void largeReductionAndShortSpatialMapAreBitExact() {
         compare(1024, 512, 1, 65, true);
         compare(1536, 768, 1, 65, false);

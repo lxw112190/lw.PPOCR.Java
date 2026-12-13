@@ -16,17 +16,27 @@ final class VectorMatMulKernel {
         if (rows >= 8 && columns >= 1024 && !Boolean.getBoolean("lwppocr.disableProjectionPanel")) {
             for (int column = 0; column < columns; column += 128) {
                 multiplyRange(left, leftOffset, right, rightOffset, output, outputOffset,
-                        rows, inner, columns, column, Math.min(columns, column + 128));
+                        rows, inner, columns, column, Math.min(columns, column + 128), columns);
             }
         } else {
             multiplyRange(left, leftOffset, right, rightOffset, output, outputOffset,
-                    rows, inner, columns, 0, columns);
+                    rows, inner, columns, 0, columns, columns);
+        }
+    }
+
+    // Keep one K x 16 block resident for every four-row group in this tile.
+    static void multiplyPanels(float[] left, int offset, float[] panels, float[] output,
+                               int rows, int inner, int columns) {
+        for (int col = 0; col < columns; col += 16) {
+            int width = Math.min(16, columns - col);
+            multiplyRange(left, offset, panels, col * inner, output, col, rows, inner,
+                    columns, 0, width, width);
         }
     }
 
     private static void multiplyRange(float[] left, int leftOffset, float[] right, int rightOffset,
                                       float[] output, int outputOffset, int rows, int inner,
-                                      int columns, int firstColumn, int endColumn) {
+                                      int columns, int firstColumn, int endColumn, int stride) {
         int bound = SPECIES.loopBound(endColumn);
         int vectorWidth = SPECIES.length();
         int pairedBound = endColumn - endColumn % (vectorWidth * 2);
@@ -43,7 +53,7 @@ final class VectorMatMulKernel {
             int column = firstColumn;
             for (; column < pairedBound; column += vectorWidth * 2) {
                 multiplyFourRowsPair(left, leftRow0, right, rightOffset + column,
-                        output, outputRow0 + column, inner, columns);
+                        output, outputRow0 + column, inner, columns, stride);
             }
             for (; column < bound; column += vectorWidth) {
                 FloatVector sum0 = FloatVector.zero(SPECIES);
@@ -57,7 +67,7 @@ final class VectorMatMulKernel {
                     sum1 = sum1.add(values.mul(left[leftRow1 + k]));
                     sum2 = sum2.add(values.mul(left[leftRow2 + k]));
                     sum3 = sum3.add(values.mul(left[leftRow3 + k]));
-                    rightRow += columns;
+                    rightRow += stride;
                 }
                 sum0.intoArray(output, outputRow0 + column);
                 sum1.intoArray(output, outputRow1 + column);
@@ -76,7 +86,7 @@ final class VectorMatMulKernel {
                     sum1 += left[leftRow1 + k] * value;
                     sum2 += left[leftRow2 + k] * value;
                     sum3 += left[leftRow3 + k] * value;
-                    rightIndex += columns;
+                    rightIndex += stride;
                 }
                 output[outputRow0 + column] = sum0;
                 output[outputRow1 + column] = sum1;
@@ -85,7 +95,7 @@ final class VectorMatMulKernel {
             }
         }
         multiplyRemainingRows(left, leftOffset, right, rightOffset, output, outputOffset,
-                row, rows, inner, columns, firstColumn, endColumn);
+                row, rows, inner, columns, firstColumn, endColumn, stride);
     }
 
     // Array-only boundaries keep vector values local to this compact hot method.
@@ -94,7 +104,7 @@ final class VectorMatMulKernel {
     private static void multiplyFourRowsPair(float[] left, int leftRow0,
                                             float[] right, int rightRow,
                                             float[] output, int outputRow0,
-                                            int inner, int columns) {
+                                            int inner, int columns, int stride) {
         int vectorWidth = SPECIES.length();
         int leftRow1 = leftRow0 + inner;
         int leftRow2 = leftRow1 + inner;
@@ -126,7 +136,7 @@ final class VectorMatMulKernel {
             sum21 = sum21.add(values1.mul(left2));
             sum30 = sum30.add(values0.mul(left3));
             sum31 = sum31.add(values1.mul(left3));
-            rightRow += columns;
+            rightRow += stride;
         }
         sum00.intoArray(output, outputRow0);
         sum01.intoArray(output, outputRow0 + vectorWidth);
@@ -142,7 +152,7 @@ final class VectorMatMulKernel {
                                               float[] right, int rightOffset,
                                               float[] output, int outputOffset,
                                               int row, int rows, int inner, int columns,
-                                              int firstColumn, int endColumn) {
+                                              int firstColumn, int endColumn, int stride) {
         int vectorWidth = SPECIES.length();
         int bound = SPECIES.loopBound(endColumn);
         int blockWidth = vectorWidth * 4;
@@ -166,7 +176,7 @@ final class VectorMatMulKernel {
                             SPECIES, right, rightRow + vectorWidth * 2).mul(value));
                     sum3 = sum3.add(FloatVector.fromArray(
                             SPECIES, right, rightRow + vectorWidth * 3).mul(value));
-                    rightRow += columns;
+                    rightRow += stride;
                 }
                 sum0.intoArray(output, outputRow + column);
                 sum1.intoArray(output, outputRow + column + vectorWidth);
@@ -179,7 +189,7 @@ final class VectorMatMulKernel {
                 for (int k = 0; k < inner; k++) {
                     sum = sum.add(FloatVector.fromArray(SPECIES, right, rightRow)
                             .mul(left[leftRow + k]));
-                    rightRow += columns;
+                    rightRow += stride;
                 }
                 sum.intoArray(output, outputRow + column);
             }
@@ -188,7 +198,7 @@ final class VectorMatMulKernel {
                 int rightIndex = rightOffset + column;
                 for (int k = 0; k < inner; k++) {
                     sum += left[leftRow + k] * right[rightIndex];
-                    rightIndex += columns;
+                    rightIndex += stride;
                 }
                 output[outputRow + column] = sum;
             }

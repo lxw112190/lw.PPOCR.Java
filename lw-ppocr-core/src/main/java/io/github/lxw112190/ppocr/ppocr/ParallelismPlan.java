@@ -35,7 +35,7 @@ public final class ParallelismPlan {
                 : availableProcessors >= 8 ? 2 : 1;
         int recognizerIntraOp = Math.min(desiredIntraOp,
                 Math.max(1, availableProcessors / lineWorkers));
-        int detectorIntraOp = Math.min(availableProcessors, 4);
+        int detectorIntraOp = Math.min(availableProcessors, 8);
         return new ParallelismPlan(availableProcessors, lineWorkers, lineWorkers,
                 lineWorkers, recognizerIntraOp, detectorIntraOp);
     }

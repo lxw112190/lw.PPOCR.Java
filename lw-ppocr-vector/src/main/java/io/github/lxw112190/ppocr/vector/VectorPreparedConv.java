@@ -1,6 +1,7 @@
 package io.github.lxw112190.ppocr.vector;
 
 import io.github.lxw112190.ppocr.kernels.PreparedConvBackend;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -17,6 +18,7 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
     private final float[] packed;
     private final float[] sourceWeights;
     private final int sourceOffset;
+    private final boolean wide;
 
     /** Cache lifetime follows canonical model weights, not shape-specialized sessions. */
     static final class Weights {
@@ -53,11 +55,17 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
                 || p[5] * p[6] <= 1 || p[5] > 5 || p[6] > 5
                 || p[7] <= 0 || p[8] <= 0 || p[9] <= 0 || p[10] <= 0
                 || p[16] <= 0 || p[17] <= 0) return null;
-        float[] packed = cache.pack(weights, offset, p[1], p[4], p[5] * p[6]);
-        return new VectorPreparedConv(p, packed, packed == null ? weights : null, offset);
+        // Zero-filled im2col padding is equivalent to skipping a tap for finite
+        // weights and a non-negative-zero initial accumulator. Guard both.
+        boolean wide = LANES == 8 && p[17] % 16 == 0 && p[8] <= 2
+                && (long) p[1] * p[5] * p[6] <= 8192
+                && allFinite(weights, offset, Math.multiplyExact(p[1] * p[5] * p[6], p[4]));
+        float[] packed = wide ? null : cache.pack(weights, offset, p[1], p[4], p[5] * p[6]);
+        return new VectorPreparedConv(p, packed, packed == null ? weights : null, offset, wide);
     }
 
-    private VectorPreparedConv(int[] p, float[] packed, float[] sourceWeights, int sourceOffset) {
+    private VectorPreparedConv(int[] p, float[] packed, float[] sourceWeights, int sourceOffset, boolean wide) {
+        this.wide = wide;
         channels = p[1]; height = p[2]; width = p[3]; outChannels = p[4];
         kh = p[5]; kw = p[6]; sh = p[7]; sw = p[8]; dh = p[9]; dw = p[10];
         pt = p[11]; pl = p[12]; oh = p[16]; ow = p[17];
@@ -67,6 +75,7 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
 
     public int scratchFloats() {
         int panel = Math.addExact(Math.multiplyExact(inner, PIXELS), PIXELS * LANES + kh * kw * PIXELS);
+        if (wide) return Math.max(inner * 32, panel + inner * LANES);
         return packed == null ? Math.addExact(panel, Math.multiplyExact(inner, outChannels)) : panel;
     }
     public int outputRows() { return oh; }
@@ -74,6 +83,10 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
 
     public void runRows(float[] input, int inputOffset, float[] bias, int biasOffset,
                         float[] output, int outputOffset, float[] scratch, int firstRow, int endRow) {
+        if (wide && !negativeZeroBias(bias, biasOffset)) {
+            runWide(input, inputOffset, bias, biasOffset, output, outputOffset, scratch, firstRow, endRow);
+            return;
+        }
         int validity = inner * PIXELS + PIXELS * LANES;
         int plane = oh * ow;
         float[] weights = packed;
@@ -82,7 +95,7 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
             // Keep the same arithmetic path when the model cache budget is full.
             // Repack into session-reused scratch, never a per-call allocation.
             weights = scratch; weightBase = validity + kh * kw * PIXELS;
-            packInto(sourceWeights, sourceOffset, weights, weightBase, inner, outChannels);
+            if (!wide) packInto(sourceWeights, sourceOffset, weights, weightBase, inner, outChannels);
         }
         for (int y = firstRow; y < endRow; y++) {
             for (int x = 0; x < ow; x += PIXELS) {
@@ -118,14 +131,62 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
                     }
                 }
                 for (int oc = 0; oc < outChannels; oc += LANES) {
-                    if (interior) interiorTile(weights, weightBase + oc * inner, scratch, inner, bias, biasOffset + oc);
-                    else microtile(weights, weightBase + oc * inner, scratch, inner, kh * kw,
+                    int base = weightBase + oc * inner;
+                    if (wide) {
+                        // Rare -0 bias fallback. Keep only one OC block in scratch.
+                        base = weightBase;
+                        packInto(sourceWeights, sourceOffset + oc * inner, weights, base, inner, LANES);
+                    }
+                    if (interior) interiorTile(weights, base, scratch, inner, bias, biasOffset + oc);
+                    else microtile(weights, base, scratch, inner, kh * kw,
                                 bias, biasOffset + oc, count);
                     for (int pixel = 0; pixel < count; pixel++) for (int lane = 0; lane < LANES; lane++) {
                         output[outputOffset + (oc + lane) * plane + y * ow + x + pixel] =
                                 scratch[inner * PIXELS + pixel * LANES + lane];
                     }
                 }
+            }
+        }
+    }
+
+    private static boolean allFinite(float[] weights, int offset, int length) {
+        for (int i = 0; i < length; i++) if (!Float.isFinite(weights[offset + i])) return false;
+        return true;
+    }
+
+    private boolean negativeZeroBias(float[] bias, int offset) {
+        if (bias == null) return false;
+        for (int i = 0; i < outChannels; i++)
+            if (Float.floatToRawIntBits(bias[offset + i]) == Integer.MIN_VALUE) return true;
+        return false;
+    }
+
+    private void runWide(float[] input, int inputOffset, float[] bias, int biasOffset,
+                         float[] output, int outputOffset, float[] scratch, int firstRow, int endRow) {
+        for (int y = firstRow; y < endRow; y++) {
+            for (int x = 0; x < ow; x += 32) {
+                int pixels = Math.min(32, ow - x);
+                int dst = 0;
+                for (int ic = 0; ic < channels; ic++) {
+                    for (int ky = 0; ky < kh; ky++) {
+                        int iy = y * sh - pt + ky * dh;
+                        int src = inputOffset + (ic * height + iy) * width;
+                        for (int kx = 0; kx < kw; kx++, dst += 32) {
+                            int ix = x * sw - pl + kx * dw;
+                            if (iy < 0 || iy >= height) {
+                                Arrays.fill(scratch, dst, dst + 32, 0f);
+                            } else if (ix >= 0 && ix < width - (pixels - 1) * sw) {
+                                if (sw == 1) System.arraycopy(input, src + ix, scratch, dst, pixels);
+                                else for (int t = 0; t < pixels; t++) scratch[dst + t] = input[src + ix + t * 2];
+                            } else {
+                                for (int t = 0; t < pixels; t++, ix += sw)
+                                    scratch[dst + t] = ix >= 0 && ix < width ? input[src + ix] : 0f;
+                            }
+                        }
+                    }
+                }
+                VectorPanel32.multiply(scratch, sourceWeights, sourceOffset, inner, outChannels,
+                        bias, biasOffset, output, outputOffset + y * ow + x, oh * ow, pixels);
             }
         }
     }

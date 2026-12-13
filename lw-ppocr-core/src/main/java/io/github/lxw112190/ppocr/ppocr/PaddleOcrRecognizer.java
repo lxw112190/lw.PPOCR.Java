@@ -29,6 +29,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
             if (context != null) context.setIntraOpParallelism(count);
         }
         if (fallbackSession != null) fallbackSession.setIntraOpParallelism(count);
+        if (splitGroup != null) splitGroup.context.setIntraOpParallelism(count);
     }
     private int intraOpParallelism = 1;
     private static final int DEFAULT_MAXIMUM_WIDTH = 960;
@@ -41,6 +42,8 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
     private RecSessionContext fallbackSession;
     private final RecognitionGroup[] reusableGroups;
     private RecognitionGroup fallbackGroup;
+    private RecognitionGroup splitGroup;
+    private int previousHeavyWidth;
     private final RecognitionGroup[] activeGroups;
     private int activeGroupCount;
     private final ReusableParallelExecutor parallelExecutor;
@@ -69,7 +72,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         this.backend = backend;
         this.sessions = new RecSessionContext[RecWidthPolicy.bucketCount()];
         this.reusableGroups = new RecognitionGroup[RecWidthPolicy.bucketCount()];
-        this.activeGroups = new RecognitionGroup[RecWidthPolicy.bucketCount()];
+        this.activeGroups = new RecognitionGroup[RecWidthPolicy.bucketCount() + 1];
         this.parallelExecutor = new ReusableParallelExecutor(DaemonThreadFactory.INSTANCE);
         this.groupWorkerAction = new GroupWorkerAction();
     }
@@ -120,6 +123,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         ensureOpen();
         long bytes = fallbackSession == null ? 0L : fallbackSession.projectionScratchBytes();
         for (RecSessionContext context : sessions) if (context != null) bytes += context.projectionScratchBytes();
+        if (splitGroup != null) bytes += splitGroup.context.projectionScratchBytes();
         return bytes;
     }
 
@@ -127,6 +131,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         ensureOpen();
         int count = fallbackSession == null ? 0 : fallbackSession.fusedConvCount();
         for (RecSessionContext context : sessions) if (context != null) count += context.fusedConvCount();
+        if (splitGroup != null) count += splitGroup.context.fusedConvCount();
         return count;
     }
 
@@ -134,18 +139,20 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         ensureOpen();
         long bytes = fallbackSession == null ? 0 : fallbackSession.spatialScratchBytes();
         for (RecSessionContext context : sessions) if (context != null) bytes += context.spatialScratchBytes();
+        if (splitGroup != null) bytes += splitGroup.context.spatialScratchBytes();
         return bytes;
     }
 
     /** Returns the combined workspace measurements of currently prepared REC width sessions. */
     public WorkspaceDiagnostics workspaceDiagnostics() {
         ensureOpen();
-        WorkspaceDiagnostics[] values = new WorkspaceDiagnostics[sessions.length + 1];
+        WorkspaceDiagnostics[] values = new WorkspaceDiagnostics[sessions.length + 2];
         int count = 0;
         for (RecSessionContext context : sessions) {
             if (context != null) values[count++] = context.workspaceDiagnostics();
         }
         if (fallbackSession != null) values[count++] = fallbackSession.workspaceDiagnostics();
+        if (splitGroup != null) values[count++] = splitGroup.context.workspaceDiagnostics();
         return WorkspaceDiagnostics.aggregate(Arrays.copyOf(values, count));
     }
 
@@ -174,6 +181,10 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         for (int i = 0; i < sessions.length; i++) {
             if (sessions[i] != null) values[i] = sessions[i].workspaceDiagnostics().getWorkspaceBytes();
         }
+        if (splitGroup != null) {
+            int slot = RecWidthPolicy.bucketIndex(splitGroup.targetWidth);
+            values[slot] += splitGroup.context.workspaceDiagnostics().getWorkspaceBytes();
+        }
         return values;
     }
 
@@ -187,6 +198,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
     public int preparedSessionCount() {
         ensureOpen();
         int count = fallbackSession == null ? 0 : 1;
+        if (splitGroup != null) count++;
         for (RecSessionContext context : sessions) if (context != null) count++;
         return count;
     }
@@ -207,8 +219,8 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         validateObjectResults(sources.size(), results);
         if (sources.isEmpty()) return;
 
-        prepareGroups(sources);
         try {
+            prepareGroups(sources);
             executeGroups(parallelism, results, null, null, null, null);
         } finally {
             resetGroups();
@@ -223,8 +235,8 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         validatePrimitiveResults(sources.size(), texts, scores, emittedCounts, resizedWidths);
         if (sources.isEmpty()) return;
 
-        prepareGroups(sources);
         try {
+            prepareGroups(sources);
             executeGroups(parallelism, null, texts, scores, emittedCounts, resizedWidths);
         } finally {
             resetGroups();
@@ -278,6 +290,7 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
     private void executeGroups(int parallelism, RecRecognitionResult[] objectResults,
                                String[] texts, float[] scores, int[] emittedCounts,
                                int[] resizedWidths) {
+        if (parallelism > 1 && dynamicWidth) splitHeavyGroup(parallelism);
         int workers = Math.min(parallelism, activeGroupCount);
         if (workers == 1) {
             for (int i = 0; i < activeGroupCount; i++) {
@@ -294,6 +307,44 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         } finally {
             groupWorkerAction.clear();
         }
+    }
+
+    // Independent sessions are needed only when two workers share a width.
+    // Retain at most one additional workspace across all five buckets.
+    private void splitHeavyGroup(int parallelism) {
+        RecognitionGroup largest = activeGroups[0];
+        long total = 0;
+        for (int i = 0; i < activeGroupCount; i++) {
+            RecognitionGroup g = activeGroups[i];
+            total += g.estimatedWork();
+            if (g.estimatedWork() > largest.estimatedWork()) largest = g;
+        }
+        // Splitting is worthwhile if the largest group exceeds the ideal
+        // per-worker load by at least 25%. Equal widths keep their input order.
+        if (largest.size < 2 || largest == fallbackGroup ||
+                largest.estimatedWork() * Math.min(parallelism, activeGroupCount + 1L) * 4 < total * 5) return;
+        // Do not rebuild the spare session on every page of a mixed-width stream.
+        int previous = previousHeavyWidth;
+        previousHeavyWidth = largest.targetWidth;
+        if (splitGroup != null && splitGroup.targetWidth != largest.targetWidth
+                && previous != largest.targetWidth) return;
+        if (splitGroup == null || splitGroup.targetWidth != largest.targetWidth) {
+            if (splitGroup != null) {
+                splitGroup.context.close();
+                splitGroup = null;
+            }
+            RecSessionContext extra = new RecSessionContext(model, largest.targetWidth,
+                    dictionary.classCount(), backend);
+            extra.setIntraOpParallelism(intraOpParallelism);
+            splitGroup = new RecognitionGroup(largest.targetWidth, extra);
+        }
+        activeGroups[activeGroupCount++] = splitGroup;
+        int keep = largest.size - largest.size / 2;
+        for (int i = keep; i < largest.size; i++) {
+            splitGroup.add(largest.indexes[i], largest.sources[i]);
+            largest.sources[i] = null;
+        }
+        largest.size = keep;
     }
 
     private void resetGroups() {
@@ -393,6 +444,10 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
             if (fallbackSession != null) {
                 fallbackSession.close();
                 fallbackSession = null;
+            }
+            if (splitGroup != null) {
+                splitGroup.context.close();
+                splitGroup = null;
             }
             resetGroups();
             Arrays.fill(reusableGroups, null);

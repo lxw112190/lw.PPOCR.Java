@@ -35,6 +35,7 @@ public final class ParallelismPlanTest {
     private static void assertAuto(int processors, int lineWorkers, int recIntraOp) {
         ParallelismPlan plan = ParallelismPlan.automatic(processors, 16);
         Assert.assertEquals(processors, plan.getAvailableProcessors());
+        Assert.assertEquals(Math.min(8, processors), plan.getDetectorIntraOp());
         Assert.assertEquals(lineWorkers, plan.getLineWorkers());
         Assert.assertEquals(lineWorkers, plan.getClassifierWorkers());
         Assert.assertEquals(lineWorkers, plan.getRecognizerWorkers());

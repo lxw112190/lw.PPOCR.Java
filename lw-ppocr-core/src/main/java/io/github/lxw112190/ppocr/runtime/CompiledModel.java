@@ -82,7 +82,7 @@ final class CompiledModel {
         return constant == null ? null : constant.raw();
     }
 
-    PreparedMatMulWeights preparedMatMulWeights(int tensorIndex, int inner, int columns) {
+    PreparedMatMulWeights preparedMatMulWeights(int tensorIndex, int inner, int columns, boolean panels) {
         if (tensorIndex < 0 || tensorIndex >= constants.length || inner <= 0 || columns <= 0) {
             throw new IllegalArgumentException("prepared MatMul weight request is invalid");
         }
@@ -99,7 +99,7 @@ final class CompiledModel {
                     throw new IllegalArgumentException(
                             "MatMul weight tensor is not constant: " + tensorIndex);
                 }
-                value = PreparedMatMulWeights.fromLittleEndian(constant.raw(), inner, columns);
+                value = PreparedMatMulWeights.fromLittleEndian(constant.raw(), inner, columns, panels);
                 preparedMatMulWeights[tensorIndex] = value;
             }
             verifyPreparedMatMulShape(value, inner, columns, tensorIndex);

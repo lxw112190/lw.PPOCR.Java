@@ -114,7 +114,11 @@ public final class PreparedExecution {
     public float[] constant(int tensorIndex) { return compiledModel.constant(tensorIndex); }
     ByteBuffer constantRaw(int tensorIndex) { return compiledModel.constantRaw(tensorIndex); }
     PreparedMatMulWeights preparedMatMulWeights(int tensorIndex, int inner, int columns) {
-        return compiledModel.preparedMatMulWeights(tensorIndex, inner, columns);
+        return preparedMatMulWeights(tensorIndex, inner, columns, false);
+    }
+
+    PreparedMatMulWeights preparedMatMulWeights(int tensorIndex, int inner, int columns, boolean panels) {
+        return compiledModel.preparedMatMulWeights(tensorIndex, inner, columns, panels);
     }
     long preparedMatMulWeightBytes() { return compiledModel.preparedMatMulWeightBytes(); }
     /** Returns the currently materialized canonical constant storage in bytes. */
