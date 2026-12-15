@@ -31,6 +31,30 @@ public final class PanelProjectionTest {
             assertArrayEquals(expected, actual);
             assertArrayEquals(logits, l, 0f);
             assertArrayEquals(scores, s, 0f);
+            backend.projectGreedyPanels(left, 5, packed.data(), bias, rows, inner, classes,
+                    actual, l, s, new float[32 * classes]);
+            assertArrayEquals(expected, actual);
+            assertArrayEquals(logits, l, 0f);
+            for (int i = 0; i < rows; i++) {
+                assertEquals(expected[i] == 0 ? 0f : scores[i], s[i], 0f);
+            }
         }
+    }
+
+    @Test public void greedyBlankTiesClearStaleScoresAndStillValidateLogits() {
+        VectorBackend backend = new VectorBackend();
+        int classes = 32;
+        float[] input = {1f}, weights = new float[classes], bias = new float[classes];
+        int[] ids = {7};
+        float[] logits = {1f}, scores = {1f}, scratch = new float[32 * classes];
+        backend.projectPanels(input, 0, weights, bias, 1, 1, classes, ids, logits, scores, scratch);
+        assertEquals(0, ids[0]);
+        assertEquals(1f / classes, scores[0], 0f);
+        backend.projectGreedyPanels(input, 0, weights, bias, 1, 1, classes, ids, logits, scores, scratch);
+        assertEquals(0, ids[0]);
+        assertEquals(0f, scores[0], 0f);
+        bias[classes - 1] = Float.NaN;
+        assertThrows(IllegalArgumentException.class, () -> backend.projectGreedyPanels(
+                input, 0, weights, bias, 1, 1, classes, ids, logits, scores, scratch));
     }
 }

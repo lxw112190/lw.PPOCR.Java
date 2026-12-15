@@ -40,12 +40,14 @@ public final class VectorPreparedConvTest {
     }
 
     @Test public void widePanelsMatchScalarWithStridesShardsAndSpecialValues() {
-        int channels = 7, oc = 16, oh = 5;
+        int channels = 7, oh = 5;
+        for (int oc : VectorSupport.F32.length() == 8 ? new int[] {8, 12, 16} : new int[] {16})
         for (int ow : new int[] {16, 32, 48}) for (int stride : new int[] {1, 2}) {
             int h = oh * stride, w = ow * stride;
             int[] p = {1, channels, h, w, oc, 3, 3, stride, stride,
                     1, 1, 1, 1, 1, 1, 1, oh, ow};
             for (int mode = 0; mode < 4; mode++) {
+                if (mode == 2 && oc < 16) continue; // Nonfinite narrow weights use general Conv.
                 float[] input = values(channels * h * w + 3);
                 float[] weights = values(oc * channels * 9 + 5);
                 float[] bias = mode == 0 ? null : values(oc + 7);

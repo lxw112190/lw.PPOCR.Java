@@ -147,7 +147,9 @@ CLS 和 REC 支持相互独立的可选并行度，同时保持输入顺序和�
 `setRecognitionParallelism` 主动启用，二者默认值均为 1。CLS 会把固定形状的
 文本行分发到共享已解码模型常量的多个 Session。REC 按预估工作量调度宽度组。
 当一个组承担的工作过多时，可以由两个 Worker 分摊，结果仍按输入顺序返回。
-所有宽度合计最多额外保留一个 Session。详见[三模型实测](docs/vector-performance.md)。
+所有宽度共用一个备用拆分组。每组分配到两个算子线程时，Vector 后端可将 Small 和
+Medium 的同宽文字行两两配对，合并计算词典投影。参与配对的各组会按需保留第二份
+前段网络工作区。内存受限时可设置 `-Dlwppocr.disableRecPair=true`。详见[三模型实测](docs/vector-performance.md)。
 
 需要统一 CPU 预算时，可使用
 `setParallelismMode(ParallelismPolicy.AUTO)`（或 `setParallelism(0)`）。AUTO
@@ -198,8 +200,9 @@ FP32 运算；默认关闭，舍入方式会变化，启用前请验证实际模
 不是每个模型都会更快。转置卷积改用固定重排掩码，避免逐向量分配，已补热机分配回归测试。
 上一轮实测 Tiny 基本与 C# 持平，Small/Medium 仍有差距；不声明普遍的速度或进程内存优势。
 
-大核普通卷积及7×7/9×9 depthwise 新增寄存器累加路径，保持 Scalar 运算顺序，
-不复制额外权重。受控实测和回退开关见[空间卷积优化记录](docs/spatial-convolution-optimization-20261007.md)；
+大核普通卷积及符合条件的 3×3、5×5、7×7、9×9 逐通道卷积在寄存器内累加，
+保持 Scalar 累加顺序，无需复制权重。逐通道卷积可在写回前直接完成 ReLU 或 HardSwish。
+受控实测和回退开关见[空间卷积优化记录](docs/spatial-convolution-optimization-20261007.md)；
 单算子收益不等于完整 OCR 加速倍数。
 最新两轮样图对照中，Medium 耗时比固定 C# 参考少约9%，Tiny/Small仍较慢。
 此成绩使用可选 FMA，且两端裁剪有差异，不作相同算子负载或多图性能声明。

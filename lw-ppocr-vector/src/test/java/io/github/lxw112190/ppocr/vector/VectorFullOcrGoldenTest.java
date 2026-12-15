@@ -3,6 +3,12 @@ package io.github.lxw112190.ppocr.vector;
 import io.github.lxw112190.ppocr.golden.FullOcrGoldenFixture;
 import io.github.lxw112190.ppocr.image.BgrImage;
 import io.github.lxw112190.ppocr.ppocr.PaddleOcr;
+import io.github.lxw112190.ppocr.ppocr.PaddleOcrRecognizer;
+import io.github.lxw112190.ppocr.ppocr.RecRecognitionResult;
+import java.util.Arrays;
+import java.util.List;
+import org.junit.Assert;
+import org.junit.Assume;
 import io.github.lxw112190.ppocr.ppocr.PaddleOcrOptions;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,6 +26,57 @@ public final class VectorFullOcrGoldenTest {
 
     @Test public void automaticOperatorParallelismMatchesPinnedCPipeline() throws Exception {
         matchesPinnedCPipeline(true);
+    }
+
+    @Test public void pairedRecognitionKeepsBoundariesOrderAndOddTail() throws Exception {
+        Assume.assumeTrue(Runtime.getRuntime().availableProcessors() >= 2);
+        for (String option : new String[] {"disableRecPair", "disableProjectionPanel",
+                "disableIntraOp", "disableProjectionFusion"}) {
+            Assume.assumeFalse(Boolean.getBoolean("lwppocr." + option));
+        }
+        Path dir = Files.createTempDirectory(Paths.get("target"), "rec-pair-");
+        Path model = dir.resolve("rec.lwm"), dictionary = dir.resolve("keys.txt");
+        copyResource(model, FullOcrGoldenFixture.ROOT + "rec/rec.lwm");
+        copyResource(dictionary, FullOcrGoldenFixture.ROOT + "rec/ppocr_keys.txt");
+        String key = "lwppocr.recPairMinimumClasses";
+        String saved = System.getProperty(key);
+        System.setProperty(key, "1024");
+        try (PaddleOcrRecognizer rec = PaddleOcrRecognizer.load(model, dictionary, new VectorBackend())) {
+            BgrImage a = FullOcrGoldenFixture.loadImage(getClass());
+            BgrImage b = new BgrImage(new byte[15 * 6], 5, 6, 15);
+            BgrImage longLine = new BgrImage(new byte[75 * 5], 25, 5, 75);
+            List<BgrImage> inputs = Arrays.asList(a, longLine, b, a, a, b);
+            List<RecRecognitionResult> expected = rec.recognizeAll(inputs, 1);
+            long[] initial = rec.workspaceBytesByWidth();
+            long weightBytes = rec.packedWeightBytes();
+            rec.setIntraOpParallelism(2);
+            List<RecRecognitionResult> actual = rec.recognizeAll(inputs, 1);
+            long[] after = rec.workspaceBytesByWidth();
+            Assert.assertEquals(2 * initial[0], after[0]);
+            Assert.assertEquals(initial[1], after[1]);
+            Assert.assertEquals(3, rec.preparedSessionCount());
+            int n = inputs.size();
+            String[] text = new String[n];
+            float[] scores = new float[n];
+            int[] counts = new int[n], widths = new int[n];
+            rec.recognizeAllInto(inputs, 1, text, scores, counts, widths);
+            for (int i = 0; i < n; i++) {
+                RecRecognitionResult ref = expected.get(i);
+                Assert.assertEquals(ref.getText(), actual.get(i).getText());
+                Assert.assertEquals(ref.getText(), text[i]);
+                Assert.assertEquals(ref.getScore(), actual.get(i).getScore(), 1e-6f);
+                Assert.assertEquals(ref.getScore(), scores[i], 1e-6f);
+                Assert.assertEquals(ref.getEmittedCount(), counts[i]);
+                Assert.assertEquals(ref.getResizedWidth(), widths[i]);
+            }
+            Assert.assertArrayEquals(after, rec.workspaceBytesByWidth());
+            Assert.assertEquals(weightBytes, rec.packedWeightBytes());
+            rec.setIntraOpParallelism(1);
+            Assert.assertEquals(expected.get(0).getText(), rec.recognize(a).getText());
+        } finally {
+            if (saved == null) System.clearProperty(key);
+            else System.setProperty(key, saved);
+        }
     }
 
     private void matchesPinnedCPipeline(boolean automatic) throws Exception {

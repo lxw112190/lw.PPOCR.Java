@@ -1,6 +1,7 @@
 package io.github.lxw112190.ppocr.ppocr;
 
 import io.github.lxw112190.ppocr.kernels.KernelBackend;
+import io.github.lxw112190.ppocr.image.BgrImage;
 import io.github.lxw112190.ppocr.model.OcrErrorCode;
 import io.github.lxw112190.ppocr.model.OcrException;
 import io.github.lxw112190.ppocr.runtime.InferenceSession;
@@ -19,6 +20,8 @@ final class RecSessionContext implements AutoCloseable {
     final int timeSteps;
     private final StringBuilder textScratch = new StringBuilder(128);
     private int resizedWidth;
+    private int secondWidth;
+    private CompactCtcOutput paired;
 
     RecSessionContext(io.github.lxw112190.ppocr.model.LwmModel model, int width, int classCount,
                       KernelBackend backend) {
@@ -52,18 +55,51 @@ final class RecSessionContext implements AutoCloseable {
         this.compactOutput = compactSession == null ? null : new CompactCtcOutput(resolvedTimeSteps);
     }
 
-    void preprocess(io.github.lxw112190.ppocr.image.BgrImage source) {
-        FloatTensorView input = projectionSession != null
-                ? projectionSession.inputView() : session.inputView();
+    void preprocess(BgrImage source) {
+        resizedWidth = preprocess(source, projectionSession != null
+                ? projectionSession.inputView() : session.inputView());
+    }
+
+    private int preprocess(BgrImage source, FloatTensorView input) {
         RecPreprocess.resizeNormalizeInto(source, width, input.array(), input.offset());
         long scaledWidth = (long) RecPreprocess.INPUT_HEIGHT * source.width();
-        resizedWidth = (int) Math.min(width,
-                (scaledWidth + source.height() - 1L) / source.height());
+        return (int) Math.min(width, (scaledWidth + source.height() - 1L) / source.height());
+    }
+
+    boolean tryPair(BgrImage first, BgrImage second) {
+        if (projectionSession == null) return false;
+        FloatTensorView other = projectionSession.tryPairInput();
+        if (other == null) return false;
+        if (paired == null) paired = new CompactCtcOutput(2 * timeSteps);
+        preprocess(first);
+        secondWidth = preprocess(second, other);
+        projectionSession.runGreedyPair(paired.classIds(), paired.logits(), paired.probabilities());
+        return true;
+    }
+
+    void decodePairLine(int lane, PaddleOcrDictionary dictionary, int index,
+                        RecRecognitionResult[] objects, String[] texts, float[] scores,
+                        int[] emittedCounts, int[] resizedWidths) {
+        // Restore a single CTC sequence. Adjacent equal labels on different lines
+        // must both survive and each score uses its own emitted character count.
+        int offset = lane * timeSteps;
+        System.arraycopy(paired.classIds(), offset, compactOutput.classIds(), 0, timeSteps);
+        System.arraycopy(paired.probabilities(), offset, compactOutput.probabilities(), 0, timeSteps);
+        int scaled = lane == 0 ? resizedWidth : secondWidth;
+        if (objects != null) {
+            CtcDecodeResult result = CtcDecoder.decodeGreedy(compactOutput, dictionary);
+            objects[index] = new RecRecognitionResult(result.getText(), result.getScore(),
+                    result.getEmittedCount(), scaled);
+        } else {
+            texts[index] = CtcDecoder.decodeGreedyInto(compactOutput, dictionary,
+                    scores, index, emittedCounts, index, textScratch);
+            resizedWidths[index] = scaled;
+        }
     }
 
     CtcDecodeResult run(PaddleOcrDictionary dictionary) {
         if (projectionSession != null) {
-            projectionSession.runBound(compactOutput.classIds(), compactOutput.logits(),
+            projectionSession.runGreedy(compactOutput.classIds(), compactOutput.logits(),
                     compactOutput.probabilities());
             return CtcDecoder.decodeGreedy(compactOutput, dictionary);
         }
@@ -76,7 +112,7 @@ final class RecSessionContext implements AutoCloseable {
     String runInto(PaddleOcrDictionary dictionary, float[] scores, int scoreIndex,
                    int[] emittedCounts, int emittedIndex) {
         if (projectionSession != null) {
-            projectionSession.runBound(compactOutput.classIds(), compactOutput.logits(),
+            projectionSession.runGreedy(compactOutput.classIds(), compactOutput.logits(),
                     compactOutput.probabilities());
             return CtcDecoder.decodeGreedyInto(compactOutput, dictionary,
                     scores, scoreIndex, emittedCounts, emittedIndex, textScratch);
@@ -93,6 +129,10 @@ final class RecSessionContext implements AutoCloseable {
     void setIntraOpParallelism(int count) {
         if (projectionSession != null) projectionSession.setIntraOpParallelism(count);
         else session.setIntraOpParallelism(count);
+    }
+
+    int preparedSessionCount() {
+        return projectionSession == null ? 1 : projectionSession.preparedSessionCount();
     }
 
     boolean usesProjectionFusion() { return projectionSession != null; }

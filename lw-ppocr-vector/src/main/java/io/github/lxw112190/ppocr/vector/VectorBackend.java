@@ -408,8 +408,14 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
                              int kh, int kw, int sh, int sw, int dh, int dw,
                              int pt, int pl, int pb, int pr, int groups, int oh, int ow,
                              ConvEpilogue epilogue, int channelBase, float[] residual, int residualOffset) {
-        // Keep the proven register-blocked dot-product kernel intact. The physical
-        // instruction writes only its final allocation and finishes it in place.
+        if (VectorDepthwiseRegister.supports(channels, outputChannels, groups, height, width,
+                kh, kw, sh, sw, dh, dw, pt, pl, pb, pr, oh, ow)
+                && epilogue.factor == null && epilogue.postBias == null && residual == null
+                && (epilogue.activation == ConvEpilogue.RELU || epilogue.activation == ConvEpilogue.HARD_SWISH)) {
+            VectorDepthwiseRegister.apply(input, inputOffset, weights, weightOffset, bias, biasOffset,
+                    output, outputOffset, batch, channels, height, width, kh, sh, oh, epilogue);
+            return;
+        }
         conv(input, inputOffset, weights, weightOffset, bias, biasOffset, output, outputOffset,
                 batch, channels, height, width, outputChannels, kh, kw, sh, sw, dh, dw,
                 pt, pl, pb, pr, groups, oh, ow);
@@ -433,6 +439,26 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
     public void projectPanels(float[] activations, int activationOffset, float[] panels,
                               float[] bias, int rows, int inner, int columns,
                               int[] indices, float[] logits, float[] probabilities, float[] scratch) {
+        project(activations, activationOffset, panels, bias, rows, inner, columns,
+                indices, logits, probabilities, scratch, false);
+    }
+
+    @Override
+    public boolean supportsPairedPanels(int rowsPerLine, int inner, int columns) {
+        return supportsProjectionArgMax(2 * rowsPerLine, inner, columns);
+    }
+
+    @Override
+    public void projectGreedyPanels(float[] activations, int activationOffset, float[] panels,
+                              float[] bias, int rows, int inner, int columns,
+                              int[] indices, float[] logits, float[] probabilities, float[] scratch) {
+        project(activations, activationOffset, panels, bias, rows, inner, columns,
+                indices, logits, probabilities, scratch, true);
+    }
+
+    private static void project(float[] activations, int activationOffset, float[] panels,
+                              float[] bias, int rows, int inner, int columns,
+                              int[] indices, float[] logits, float[] probabilities, float[] scratch, boolean greedy) {
         if (activations == null || panels == null || bias == null || indices == null
                 || logits == null || probabilities == null || scratch == null
                 || rows <= 0 || inner <= 0 || columns <= 0 || activationOffset < 0
@@ -448,7 +474,7 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
             VectorMatMulKernel.multiplyPanels(activations, activationOffset + base * inner, panels,
                     scratch, n, inner, columns);
             VectorProjectionArgMaxKernel.finish(scratch, n, columns, bias, 0,
-                    indices, logits, probabilities, base);
+                    indices, logits, probabilities, base, greedy);
         }
     }
 
@@ -476,7 +502,7 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
             matMul(activations, activationOffset + rowBase * inner, weights, weightOffset,
                     rowScratch, 0, blockRows, inner, columns);
             VectorProjectionArgMaxKernel.finish(rowScratch, blockRows, columns, bias, biasOffset,
-                    bestIndices, bestLogits, bestProbabilities, rowBase);
+                    bestIndices, bestLogits, bestProbabilities, rowBase, false);
         }
     }
 
@@ -508,17 +534,12 @@ public final class VectorBackend implements KernelBackend, FusedGeluBackend,
             return;
         }
         if (groups == channels && outputChannels == channels && strideWidth == 1) {
-            if (!Boolean.getBoolean("lwppocr.disableDepthwiseRegister")
-                    && kernelHeight == kernelWidth && (kernelHeight == 7 || kernelHeight == 9)
-                    && (strideHeight == 1 || strideHeight == 2)
-                    && dilationHeight == 1 && dilationWidth == 1
-                    && padTop == kernelHeight / 2 && padBottom == padTop
-                    && padLeft == kernelWidth / 2 && padRight == padLeft
-                    && outputHeight == (height + strideHeight - 1) / strideHeight
-                    && outputWidth == width) {
+            if (VectorDepthwiseRegister.supports(channels, outputChannels, groups, height, width,
+                    kernelHeight, kernelWidth, strideHeight, strideWidth, dilationHeight, dilationWidth,
+                    padTop, padLeft, padBottom, padRight, outputHeight, outputWidth)) {
                 VectorDepthwiseRegister.apply(input, inputOffset, weights, weightOffset, bias, biasOffset,
                         output, outputOffset, batch, channels, height, width,
-                        kernelHeight, strideHeight, outputHeight);
+                        kernelHeight, strideHeight, outputHeight, null);
                 return;
             }
             if (kernelHeight == 5 && kernelWidth == 5 && strideHeight == 1

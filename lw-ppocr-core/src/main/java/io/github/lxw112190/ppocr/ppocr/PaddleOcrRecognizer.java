@@ -197,9 +197,9 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
     /** Returns the number of currently prepared REC width sessions. */
     public int preparedSessionCount() {
         ensureOpen();
-        int count = fallbackSession == null ? 0 : 1;
-        if (splitGroup != null) count++;
-        for (RecSessionContext context : sessions) if (context != null) count++;
+        int count = fallbackSession == null ? 0 : fallbackSession.preparedSessionCount();
+        if (splitGroup != null) count += splitGroup.context.preparedSessionCount();
+        for (RecSessionContext context : sessions) if (context != null) count += context.preparedSessionCount();
         return count;
     }
 
@@ -309,8 +309,8 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         }
     }
 
-    // Independent sessions are needed only when two workers share a width.
-    // Retain at most one additional workspace across all five buckets.
+    // Keep a single spare group for splitting across widths. Each group can
+    // separately acquire a second prefix workspace for same-width pairs.
     private void splitHeavyGroup(int parallelism) {
         RecognitionGroup largest = activeGroups[0];
         long total = 0;
@@ -340,11 +340,42 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
         }
         activeGroups[activeGroupCount++] = splitGroup;
         int keep = largest.size - largest.size / 2;
+        // A balanced split can strand a second queue behind an already busy worker.
+        // Try adjacent cuts against the same longest-first scheduler used below.
+        if (activeGroupCount > parallelism) {
+            long best = scheduleCost(largest, keep, parallelism);
+            int limit = Math.min(largest.size, keep + 17);
+            for (int n = keep + 1; n < limit && n * (long) largest.targetWidth < best; n++) {
+                long cost = scheduleCost(largest, n, parallelism);
+                if (cost < best) { best = cost; keep = n; }
+            }
+        }
         for (int i = keep; i < largest.size; i++) {
             splitGroup.add(largest.indexes[i], largest.sources[i]);
             largest.sources[i] = null;
         }
         largest.size = keep;
+    }
+
+    private final long[] pendingWork = new long[RecWidthPolicy.bucketCount() + 1];
+    private final long[] workerLoads = new long[RecWidthPolicy.bucketCount() + 1];
+
+    private long scheduleCost(RecognitionGroup group, int keep, int workers) {
+        for (int i = 0; i < activeGroupCount; i++) {
+            RecognitionGroup g = activeGroups[i];
+            pendingWork[i] = g == group ? (long) keep * group.targetWidth
+                    : g == splitGroup ? (long) (group.size - keep) * group.targetWidth : g.estimatedWork();
+        }
+        Arrays.sort(pendingWork, 0, activeGroupCount);
+        Arrays.fill(workerLoads, 0, workers, 0L);
+        long maximum = 0;
+        for (int i = activeGroupCount - 1; i >= 0; i--) {
+            int slot = 0;
+            for (int w = 1; w < workers; w++) if (workerLoads[w] < workerLoads[slot]) slot = w;
+            workerLoads[slot] += pendingWork[i];
+            maximum = Math.max(maximum, workerLoads[slot]);
+        }
+        return maximum;
     }
 
     private void resetGroups() {
@@ -411,6 +442,13 @@ public final class PaddleOcrRecognizer implements AutoCloseable {
                            String[] texts, float[] scores, int[] emittedCounts,
                            int[] resizedWidths) {
         for (int i = 0; i < group.size; i++) {
+            if (i + 1 < group.size && group.context.tryPair(group.sources[i], group.sources[i + 1])) {
+                for (int lane = 0; lane < 2; lane++)
+                    group.context.decodePairLine(lane, dictionary, group.indexes[i + lane],
+                            objectResults, texts, scores, emittedCounts, resizedWidths);
+                i++;
+                continue;
+            }
             int resultIndex = group.indexes[i];
             if (objectResults != null) {
                 objectResults[resultIndex] = recognize(group.sources[i], group.context);

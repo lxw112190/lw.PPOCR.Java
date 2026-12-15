@@ -162,7 +162,10 @@ reading order. Applications opt in through
 both default to one. CLS distributes fixed-shape line evaluations over sessions
 that share decoded model constants. REC schedules width groups by estimated work.
 When one group dominates, two workers can share its lines using independent
-workspaces. The recognizer retains at most one extra session across all buckets.
+workspaces. The recognizer keeps at most one spare group for splitting. With two
+operator threads per group, the Vector backend can process pairs of same-width
+Small/Medium lines and project both together. Each participating group lazily
+allocates a second prefix workspace. Set `-Dlwppocr.disableRecPair=true` to save memory.
 Results stay in input order. See the [three-model benchmark](docs/vector-performance.md).
 
 For CPU-budgeted scheduling, use
@@ -227,8 +230,9 @@ use cached shuffle masks to avoid per-vector allocations, with a hot-allocation 
 Earlier two-process repetitions put Tiny near C# parity, while Small/Medium
 remain slower; this is not a claim of a universal speed or memory advantage.
 
-Wide dense and 7x7/9x9 depthwise convolutions now retain spatial sums in registers,
-preserving Scalar arithmetic without extra weight copies. See the
+Wide dense and eligible 3×3, 5×5, 7×7 and 9×9 depthwise convolutions keep spatial sums
+in registers. Simple ReLU and HardSwish activations can run before the depthwise output
+is stored. The kernels preserve Scalar accumulation order without extra weight copies. See the
 [spatial-convolution record](docs/spatial-convolution-optimization-20261007.md)
 for controlled measurements and fallback switches; focused gains are not full-OCR speedups.
 The latest two-process sample comparison measures Medium about 9% lower latency

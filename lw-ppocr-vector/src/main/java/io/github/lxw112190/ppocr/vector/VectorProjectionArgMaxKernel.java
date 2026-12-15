@@ -11,7 +11,7 @@ final class VectorProjectionArgMaxKernel {
 
     static void finish(float[] rowScratch, int rows, int columns, float[] bias, int biasOffset,
                        int[] bestIndices, float[] bestLogits, float[] bestProbabilities,
-                       int rowOffset) {
+                       int rowOffset, boolean greedy) {
         int bound = SPECIES.loopBound(columns);
         for (int localRow = 0; localRow < rows; localRow++) {
             int row = rowOffset + localRow;
@@ -40,6 +40,15 @@ final class VectorProjectionArgMaxKernel {
                     maximum = value;
                     best = column;
                 }
+            }
+
+            // Only the recognizer opts in. Validate every logit and preserve
+            // the blank ID so that repeats across blanks still decode correctly.
+            if (greedy && best == 0) {
+                bestIndices[row] = 0;
+                bestLogits[row] = maximum;
+                bestProbabilities[row] = 0;
+                continue;
             }
 
             // Keep one sum per lane. Vector EXP and

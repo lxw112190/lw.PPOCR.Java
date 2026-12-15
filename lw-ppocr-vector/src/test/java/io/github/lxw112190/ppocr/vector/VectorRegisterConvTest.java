@@ -1,6 +1,7 @@
 package io.github.lxw112190.ppocr.vector;
 
 import io.github.lxw112190.ppocr.kernels.ScalarBackend;
+import io.github.lxw112190.ppocr.kernels.ConvEpilogue;
 import java.util.Arrays;
 import java.util.Random;
 import org.junit.Test;
@@ -15,7 +16,7 @@ public final class VectorRegisterConvTest {
     }
 
     @Test public void depthwiseStrideHeightAndSmallImagesMatchScalarBits() {
-        for (int kernel : new int[] {3,7,9}) for (int sh : new int[] {1,2})
+        for (int kernel : new int[] {3,5,7,9}) for (int sh : new int[] {1,2})
             for (int width : new int[] {1,3,7,17,35})
                 for (int h : new int[] {1,3,11})
                     check(2,3,h,width,3,kernel,kernel,sh,3,false);
@@ -25,6 +26,33 @@ public final class VectorRegisterConvTest {
         check(2,3,3,35,7,7,7,1,1,true);
         check(1,3,3,35,3,9,9,2,3,true);
         check(1,3,3,35,3,3,3,1,3,true);
+    }
+
+    @Test public void depthwiseActivationMatchesSeparatePassAtBordersAndTails() {
+        VectorBackend vector = new VectorBackend();
+        for (int kernel : new int[]{3, 5, 7, 9}) for (int stride : new int[]{1, 2}) {
+            int p = kernel / 2, h = 5, oh = (h + stride - 1) / stride;
+            for (int width : new int[]{1, 15, 16, 17, 32, 35, 80}) {
+                float[] input = values(2 * 3 * h * width + 3);
+                float[] weights = values(3 * kernel * kernel + 4);
+                float[] bias = values(3 + 2);
+                float[] actual = new float[2 * 3 * oh * width + 12];
+                float[] expected = new float[actual.length];
+                for (int activation : new int[]{ConvEpilogue.RELU, ConvEpilogue.HARD_SWISH}) {
+                    ConvEpilogue ep = new ConvEpilogue(null, null, null, null, false, activation,
+                            1, 0, 1, 1f / 6, 0.5f);
+                    Arrays.fill(actual, -27f);
+                    Arrays.fill(expected, -27f);
+                    new ScalarBackend().conv(input, 3, weights, 4, bias, 2, expected, 6,
+                            2, 3, h, width, 3, kernel, kernel, stride, 1, 1, 1, p, p, 3, oh, width);
+                    for (int i = 6; i < expected.length - 6; i++)
+                        expected[i] = ep.apply(expected[i], 0, 0, false);
+                    vector.convEpilogue(input, 3, weights, 4, bias, 2, actual, 6, 2, 3, h, width, 3,
+                            kernel, kernel, stride, 1, 1, 1, p, p, p, p, 3, oh, width, ep, 0, null, 0);
+                    bits(expected, actual);
+                }
+            }
+        }
     }
 
     @Test public void nonEligibleGeometryStillFallsBack() {

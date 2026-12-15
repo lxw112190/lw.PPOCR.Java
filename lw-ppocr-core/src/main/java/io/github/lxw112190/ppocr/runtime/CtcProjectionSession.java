@@ -10,6 +10,7 @@ import io.github.lxw112190.ppocr.model.OcrException;
 import io.github.lxw112190.ppocr.model.OperatorType;
 import io.github.lxw112190.ppocr.model.TensorInfo;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.List;
 
 /** Specialized REC session which avoids materializing the terminal class matrix. */
@@ -24,17 +25,26 @@ public final class CtcProjectionSession implements AutoCloseable {
     private final int rows;
     private float[] compatibilityOutput;
     private boolean closed;
+    private int intraOp = 1;
+    private final Tail tail;
+    private final TensorShape inputShape;
+    private LinePair pair;
+    // Small vocabularies do not amortize the second workspace on short lines.
+    private final boolean pairEnabled = !Boolean.getBoolean("lwppocr.disableRecPair");
+    private final int pairMinimumClasses = Integer.getInteger("lwppocr.recPairMinimumClasses", 8192);
 
     private CtcProjectionSession(InferenceSession prefix, ProjectionArgMaxBackend backend,
                                  PreparedMatMulWeights weights, float[] bias,
-                                 int rows) {
+                                 Tail tail, TensorShape inputShape) {
+        this.rows = tail.rows;
+        this.tail = tail;
+        this.inputShape = inputShape;
         this.prefix = prefix;
         this.backend = backend;
         this.weights = weights;
         this.bias = bias;
         this.rowScratch = new float[backend.projectionScratchRows(rows, weights.getInner(),
                 weights.getColumns()) * weights.getColumns()];
-        this.rows = rows;
     }
 
     /** Returns null when the graph/backend does not safely support this specialization. */
@@ -63,7 +73,7 @@ public final class CtcProjectionSession implements AutoCloseable {
                 return null;
             }
             return new CtcProjectionSession(prefix, projection, prepared, bias,
-                    tail.rows);
+                    tail, prefix.execution().shapes().get(model.getGraphInputs().get(0)));
         } catch (RuntimeException e) {
             prefix.close();
             throw e;
@@ -98,6 +108,74 @@ public final class CtcProjectionSession implements AutoCloseable {
                 bestProbabilities);
     }
 
+    /** Run for greedy decoding only. Scores at blank positions can be zero. */
+    public void runGreedy(int[] ids, float[] logits, float[] probabilities) {
+        if (!weights.isPanelMajor()) {
+            runBound(ids, logits, probabilities);
+            return;
+        }
+        ensureOpen();
+        validateOutputs(ids, logits, probabilities);
+        prefix.runBound();
+        FloatTensorView activation = prefix.outputView();
+        ((PanelProjectionBackend) backend).projectGreedyPanels(activation.array(), activation.offset(),
+                weights.data(), bias, rows, weights.getInner(), weights.getColumns(),
+                ids, logits, probabilities, rowScratch);
+    }
+
+    /**
+     * Lazily reserve the second input of a same-width pair. A null result
+     * requests the ordinary single-line path. The views belong to this session.
+     */
+    public FloatTensorView tryPairInput() {
+        ensureOpen();
+        if (!pairEnabled || weights.getColumns() < pairMinimumClasses
+                || !weights.isPanelMajor() || intraOp != 2
+                || Runtime.getRuntime().availableProcessors() < 2
+                || Boolean.getBoolean("lwppocr.disableIntraOp")
+                || (long) rows * weights.getInner() > 262144
+                || !((PanelProjectionBackend) backend).supportsPairedPanels(
+                        rows, weights.getInner(), weights.getColumns())) return null;
+        if (pair == null) pair = new LinePair();
+        return pair.other.inputView();
+    }
+
+    /** Project two bound input lines as consecutive, independent time sequences. */
+    public void runGreedyPair(int[] ids, float[] logits, float[] probabilities) {
+        ensureOpen();
+        if (pair == null || intraOp != 2) throw new IllegalStateException("REC pair not prepared");
+        if (ids == null || logits == null || probabilities == null || ids.length < 2 * rows
+                || logits.length < 2 * rows || probabilities.length < 2 * rows)
+            throw new IllegalArgumentException("two compact CTC outputs required");
+        // Spend the two-CPU budget on independent prefixes instead of submitting
+        // every convolution to the same pool. Pool jobs must never submit jobs.
+        prefix.setIntraOpParallelism(1);
+        try {
+            pair.executor.run(2, pair);
+        } finally {
+            prefix.setIntraOpParallelism(intraOp);
+        }
+        ((PanelProjectionBackend) backend).projectGreedyPanels(pair.activations, 0, weights.data(),
+                bias, 2 * rows, weights.getInner(), weights.getColumns(),
+                ids, logits, probabilities, rowScratch);
+    }
+
+    private final class LinePair implements OperatorParallelExecutor.Action {
+        final OperatorParallelExecutor executor = new OperatorParallelExecutor();
+        final float[] activations = new float[2 * rows * weights.getInner()];
+        final InferenceSession other = new InferenceSession(prefix.execution().model(),
+                Collections.singletonList(inputShape), (KernelBackend) backend,
+                tail.projectionNodeIndex, tail.activationTensor);
+
+        public void run(int shard, int shards) {
+            InferenceSession lane = shard == 0 ? prefix : other;
+            lane.runBound();
+            FloatTensorView result = lane.outputView();
+            System.arraycopy(result.array(), result.offset(), activations,
+                    shard * result.length(), result.length());
+        }
+    }
+
     private void project(float[] activation, int activationOffset, int[] bestIndices,
                          float[] bestLogits, float[] bestProbabilities) {
         if (weights.isPanelMajor()) {
@@ -126,14 +204,25 @@ public final class CtcProjectionSession implements AutoCloseable {
     public void setIntraOpParallelism(int count) {
         ensureOpen();
         prefix.setIntraOpParallelism(count);
+        intraOp = count;
     }
     public int getClassCount() { return weights.getColumns(); }
-    public int fusedConvCount() { ensureOpen(); return prefix.fusedConvCount(); }
-    public long spatialScratchBytes() { ensureOpen(); return prefix.spatialScratchBytes(); }
+    public int fusedConvCount() {
+        ensureOpen();
+        return prefix.fusedConvCount() + (pair == null ? 0 : pair.other.fusedConvCount());
+    }
+
+    public int preparedSessionCount() { ensureOpen(); return pair == null ? 1 : 2; }
+    public long spatialScratchBytes() {
+        ensureOpen();
+        return prefix.spatialScratchBytes() + (pair == null ? 0 : pair.other.spatialScratchBytes());
+    }
     /** Additional retained scratch, separate from the prefix graph workspace. */
-    public long getProjectionScratchBytes() { return (long) rowScratch.length * Float.BYTES; }
+    public long getProjectionScratchBytes() {
+        return ((long) rowScratch.length + (pair == null ? 0 : pair.activations.length)) * Float.BYTES;
+    }
     public long getDenseOutputBytesAvoided() { return (long) rows * weights.getColumns() * 4L; }
-    public long getWorkspaceBytes() { ensureOpen(); return prefix.execution().workspacePlan().getTotalBytes(); }
+    public long getWorkspaceBytes() { ensureOpen(); return workspaceDiagnostics().getWorkspaceBytes(); }
     /** Returns the model-wide retained prepared projection matrix bytes. */
     public long getPackedWeightBytes() {
         ensureOpen();
@@ -143,13 +232,15 @@ public final class CtcProjectionSession implements AutoCloseable {
     public long getDecodedConstantBytes() { ensureOpen(); return prefix.decodedConstantBytes(); }
     public WorkspaceDiagnostics workspaceDiagnostics() {
         ensureOpen();
-        return prefix.workspaceDiagnostics();
+        return pair == null ? prefix.workspaceDiagnostics()
+                : WorkspaceDiagnostics.aggregate(prefix.workspaceDiagnostics(), pair.other.workspaceDiagnostics());
     }
 
     @Override
     public void close() {
         if (!closed) {
             closed = true;
+            if (pair != null) pair.other.close();
             prefix.close();
         }
     }

@@ -51,7 +51,7 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
     }
 
     static VectorPreparedConv prepare(Weights cache, float[] weights, int offset, int[] p) {
-        if (p[0] != 1 || p[15] != 1 || p[4] < 16 || p[4] % LANES != 0
+        if (p[0] != 1 || p[15] != 1 || p[4] < 8 || p[4] % 2 != 0
                 || p[5] * p[6] <= 1 || p[5] > 5 || p[6] > 5
                 || p[7] <= 0 || p[8] <= 0 || p[9] <= 0 || p[10] <= 0
                 || p[16] <= 0 || p[17] <= 0) return null;
@@ -60,6 +60,7 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
         boolean wide = LANES == 8 && p[17] % 16 == 0 && p[8] <= 2
                 && (long) p[1] * p[5] * p[6] <= 8192
                 && allFinite(weights, offset, Math.multiplyExact(p[1] * p[5] * p[6], p[4]));
+        if (!wide && (p[4] < 16 || p[4] % LANES != 0)) return null;
         float[] packed = wide ? null : cache.pack(weights, offset, p[1], p[4], p[5] * p[6]);
         return new VectorPreparedConv(p, packed, packed == null ? weights : null, offset, wide);
     }
@@ -135,7 +136,21 @@ final class VectorPreparedConv implements PreparedConvBackend.Kernel {
                     if (wide) {
                         // Rare -0 bias fallback. Keep only one OC block in scratch.
                         base = weightBase;
-                        packInto(sourceWeights, sourceOffset + oc * inner, weights, base, inner, LANES);
+                        int countOc = Math.min(LANES, outChannels - oc);
+                        for (int k = 0; k < inner; k++) for (int lane = 0; lane < countOc; lane++)
+                            weights[base + k * LANES + lane] = sourceWeights[sourceOffset + (oc + lane) * inner + k];
+                        if (countOc < LANES) {
+                            // A partial vector cannot load the bias past the last channel.
+                            for (int lane = 0; lane < countOc; lane++) for (int pixel = 0; pixel < count; pixel++) {
+                                float sum = bias[biasOffset + oc + lane];
+                                for (int k = 0; k < inner; k++) {
+                                    if (!interior && scratch[validity + (k % (kh * kw)) * PIXELS + pixel] == 0) continue;
+                                    sum += scratch[k * PIXELS + pixel] * weights[base + k * LANES + lane];
+                                }
+                                output[outputOffset + (oc + lane) * plane + y * ow + x + pixel] = sum;
+                            }
+                            continue;
+                        }
                     }
                     if (interior) interiorTile(weights, base, scratch, inner, bias, biasOffset + oc);
                     else microtile(weights, base, scratch, inner, kh * kw,
